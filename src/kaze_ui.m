@@ -852,8 +852,12 @@ static void resolve_config_path(char *out, size_t out_sz) {
         return;
     }
 
-    _cpuLabel.stringValue = [NSString stringWithFormat:@"CPU %.0f°", st.cpu_max_c];
-    _gpuLabel.stringValue = [NSString stringWithFormat:@"GPU %.0f°", st.gpu_max_c];
+    _cpuLabel.stringValue = (st.cpu_max_c >= KAZE_SENSOR_MIN_C)
+        ? [NSString stringWithFormat:@"CPU %.0f°", st.cpu_max_c]
+        : @"CPU --°";
+    _gpuLabel.stringValue = (st.gpu_max_c >= KAZE_SENSOR_MIN_C)
+        ? [NSString stringWithFormat:@"GPU %.0f°", st.gpu_max_c]
+        : @"GPU --°";
     _fanLabel.stringValue = [NSString stringWithFormat:@"%.0f rpm · %d%%", st.fan_rpm, st.fan_pct];
 
     NSColor *dotColor = [NSColor colorWithRed:0.24 green:0.74 blue:0.66 alpha:1.0];

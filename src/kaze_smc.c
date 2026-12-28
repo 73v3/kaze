@@ -222,7 +222,9 @@ static void discover_sensors(kaze_smc_t *smc) {
         if (!decode_float_value(kty, ksz, raw, &val)) {
             continue;
         }
-        if (val < KAZE_SENSOR_MIN_C || val > KAZE_SENSOR_MAX_C) {
+        // Register every finite CPU/GPU temp key even if currently 0 C (Apple Silicon
+        // power-gates the GPU rail at idle, so Tg* reads 0.0 until the GPU wakes).
+        if (val < -1.0 || val > KAZE_SENSOR_MAX_C) {
             continue;
         }
         kaze_smc_sensor_t *s = &smc->sensors[smc->sensor_count++];
