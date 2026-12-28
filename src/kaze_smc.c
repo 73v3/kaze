@@ -179,6 +179,11 @@ static bool classify_temp_key(const char name[5], kaze_sensor_kind_t *kind) {
     return false;
 }
 
+typedef struct {
+    kaze_smc_sensor_t sensor;
+    double            init_val;
+} smc_cand_t;
+
 static int base62_rank(char c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'A' && c <= 'Z') return 10 + (int)(c - 'A');
@@ -186,56 +191,82 @@ static int base62_rank(char c) {
     return -1;
 }
 
-static bool has_matching_key(const kaze_smc_sensor_t *arr, int count,
-                             const char prefix[3], int target_rank) {
-    for (int i = 0; i < count; i++) {
-        if (arr[i].name[0] == prefix[0] &&
-            arr[i].name[1] == prefix[1] &&
-            arr[i].name[2] == prefix[2] &&
-            base62_rank(arr[i].name[3]) == target_rank) {
-            return true;
-        }
-    }
-    return false;
+static int compare_cand_key(const smc_cand_t *a, const smc_cand_t *b) {
+    int cmp = memcmp(a->sensor.name, b->sensor.name, 3);
+    if (cmp != 0) return cmp;
+    return base62_rank(a->sensor.name[3]) - base62_rank(b->sensor.name[3]);
 }
 
-static void add_filtered_group(kaze_smc_t *smc, const kaze_smc_sensor_t *cands,
-                               int cand_count, kaze_sensor_kind_t kind) {
-    // Detect Apple Silicon (min, live, peak-hold) consecutive base-62 triplets (e.g. Tp0a/Tp0b/Tp0c).
-    // When triplets are present, select only the middle (live) register plus TCMb, excluding
-    // transient peak-hold registers (e.g. Tp0c, Tp3P, Tp3X, TCMz) that spike 15-20 C above core temp.
-    int triplet_mids = 0;
-    for (int i = 0; i < cand_count; i++) {
-        if (cands[i].kind != kind) continue;
-        if (cands[i].name[1] == 'C') continue; // Cluster summary keys handled separately.
-        int r = base62_rank(cands[i].name[3]);
-        if (r > 0 &&
-            has_matching_key(cands, cand_count, cands[i].name, r - 1) &&
-            has_matching_key(cands, cand_count, cands[i].name, r + 1)) {
-            triplet_mids++;
+static void add_filtered_group(kaze_smc_t *smc, const smc_cand_t *all_cands,
+                               int all_count, kaze_sensor_kind_t kind) {
+    // Collect candidates of this kind (excluding TCMz, which is a peak-hold summary).
+    smc_cand_t group[KAZE_MAX_SENSORS];
+    int gcount = 0;
+    const smc_cand_t *tcmb = NULL;
+
+    for (int i = 0; i < all_count && gcount < KAZE_MAX_SENSORS; i++) {
+        if (all_cands[i].sensor.kind != kind) continue;
+        if (memcmp(all_cands[i].sensor.name, "TCMz", 4) == 0) continue;
+        if (memcmp(all_cands[i].sensor.name, "TCMb", 4) == 0) {
+            tcmb = &all_cands[i];
+            continue;
         }
+        group[gcount++] = all_cands[i];
     }
 
-    for (int i = 0; i < cand_count && smc->sensor_count < KAZE_MAX_SENSORS; i++) {
-        if (cands[i].kind != kind) continue;
-        // Always exclude TCMz (hardware transient peak-hold summary).
-        if (memcmp(cands[i].name, "TCMz", 4) == 0) continue;
+    // Insertion sort by (prefix[0..2], base62_rank(name[3])).
+    for (int i = 1; i < gcount; i++) {
+        smc_cand_t key = group[i];
+        int j = i - 1;
+        while (j >= 0 && compare_cand_key(&group[j], &key) > 0) {
+            group[j + 1] = group[j];
+            j--;
+        }
+        group[j + 1] = key;
+    }
 
-        if (triplet_mids > 0) {
-            if (memcmp(cands[i].name, "TCMb", 4) == 0) {
-                smc->sensors[smc->sensor_count++] = cands[i];
-                continue;
+    // Partition into contiguous base-62 runs sharing name[0..2], then consume non-overlapping
+    // (min, live, peak-hold) triplets where init_val[0] <= init_val[1] <= init_val[2].
+    kaze_smc_sensor_t mids[KAZE_MAX_SENSORS];
+    int mid_count = 0;
+
+    int i = 0;
+    while (i < gcount) {
+        int run_start = i;
+        while (i + 1 < gcount &&
+               memcmp(group[i + 1].sensor.name, group[run_start].sensor.name, 3) == 0 &&
+               base62_rank(group[i + 1].sensor.name[3]) == base62_rank(group[i].sensor.name[3]) + 1) {
+            i++;
+        }
+        int run_end = i + 1;
+        int run_len = run_end - run_start;
+        if (run_len >= 3) {
+            for (int k = run_start; k + 2 < run_end; k += 3) {
+                double v0 = group[k].init_val;
+                double v1 = group[k + 1].init_val;
+                double v2 = group[k + 2].init_val;
+                if (v0 <= v1 + 0.5 && v1 <= v2 + 0.5 && mid_count < KAZE_MAX_SENSORS) {
+                    mids[mid_count++] = group[k + 1].sensor;
+                }
             }
-            if (cands[i].name[1] == 'C') continue;
-            int r = base62_rank(cands[i].name[3]);
-            if (r > 0 &&
-                has_matching_key(cands, cand_count, cands[i].name, r - 1) &&
-                has_matching_key(cands, cand_count, cands[i].name, r + 1)) {
-                smc->sensors[smc->sensor_count++] = cands[i];
-            }
-        } else {
-            // M1/M2/Intel fallback where AppleSMC exposes one live key per core.
-            smc->sensors[smc->sensor_count++] = cands[i];
+        }
+        i = run_end;
+    }
+
+    if (mid_count > 0) {
+        for (int m = 0; m < mid_count && smc->sensor_count < KAZE_MAX_SENSORS; m++) {
+            smc->sensors[smc->sensor_count++] = mids[m];
+        }
+        if (tcmb && smc->sensor_count < KAZE_MAX_SENSORS) {
+            smc->sensors[smc->sensor_count++] = tcmb->sensor;
+        }
+    } else {
+        // Fallback for M1/M2/Intel (and GPU pairs) where SMC exposes direct live sensors.
+        for (int g = 0; g < gcount && smc->sensor_count < KAZE_MAX_SENSORS; g++) {
+            smc->sensors[smc->sensor_count++] = group[g].sensor;
+        }
+        if (tcmb && smc->sensor_count < KAZE_MAX_SENSORS) {
+            smc->sensors[smc->sensor_count++] = tcmb->sensor;
         }
     }
 }
@@ -253,7 +284,7 @@ static void discover_sensors(kaze_smc_t *smc) {
                      ((uint32_t)bytes[2] <<  8) |  (uint32_t)bytes[3];
     if (total > 8192) total = 8192;
 
-    kaze_smc_sensor_t cands[KAZE_MAX_SENSORS];
+    smc_cand_t cands[KAZE_MAX_SENSORS];
     int cand_count = 0;
 
     for (uint32_t i = 0; i < total && cand_count < KAZE_MAX_SENSORS; i++) {
@@ -291,12 +322,13 @@ static void discover_sensors(kaze_smc_t *smc) {
         if (val < -1.0 || val > KAZE_SENSOR_MAX_C) {
             continue;
         }
-        kaze_smc_sensor_t *s = &cands[cand_count++];
-        s->key = out.key;
-        memcpy(s->name, name, sizeof(name));
-        s->data_size = ksz;
-        s->data_type = kty;
-        s->kind = kind;
+        smc_cand_t *c = &cands[cand_count++];
+        c->sensor.key = out.key;
+        memcpy(c->sensor.name, name, sizeof(name));
+        c->sensor.data_size = ksz;
+        c->sensor.data_type = kty;
+        c->sensor.kind = kind;
+        c->init_val = val;
     }
 
     add_filtered_group(smc, cands, cand_count, KAZE_SENSOR_CPU);
