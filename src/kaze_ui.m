@@ -571,8 +571,8 @@ static void resolve_config_path(char *out, size_t out_sz) {
 
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *btn = _statusItem.button;
-    btn.font = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightRegular];
-    btn.title = @"--%";
+    btn.title = @"";
+    btn.imagePosition = NSImageOnly;
     btn.target = self;
     btn.action = @selector(togglePopover:);
     btn.toolTip = @"kaze — macOS fan curve";
@@ -781,20 +781,72 @@ static void resolve_config_path(char *out, size_t out_sz) {
     [self updateMenuBarTitle];
 }
 
-- (void)updateMenuBarTitle {
-    NSString *title;
-    if (_state.fan_max_rpm > 0.0) {
-        if (_config.show_temp_in_bar && _state.hot_c >= KAZE_SENSOR_MIN_C) {
-            title = [NSString stringWithFormat:@"%.0f°C %d%%", _state.hot_c, _state.fan_pct];
-        } else {
-            title = [NSString stringWithFormat:@"%d%%", _state.fan_pct];
-        }
-    } else {
-        title = @"--%";
+- (NSImage *)renderMenuBarImageTemp:(NSString *)tempText fan:(NSString *)fanText {
+    NSFont *topFont = [NSFont systemFontOfSize:7.0 weight:NSFontWeightMedium];
+    NSFont *valFont = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+
+    NSDictionary *topAttrs = @{
+        NSFontAttributeName: topFont,
+        NSForegroundColorAttributeName: [NSColor blackColor]
+    };
+    NSDictionary *valAttrs = @{
+        NSFontAttributeName: valFont,
+        NSForegroundColorAttributeName: [NSColor blackColor]
+    };
+
+    NSString *fanHdr = @"FAN";
+    CGFloat fanColW = ceil(fmax([fanHdr sizeWithAttributes:topAttrs].width,
+                                [fanText sizeWithAttributes:valAttrs].width));
+
+    CGFloat colGap = 11.0;
+    CGFloat padX   = 2.0;
+    CGFloat tempColW = 0.0;
+    NSString *tempHdr = @"MAX";
+    if (tempText != nil) {
+        tempColW = ceil(fmax([tempHdr sizeWithAttributes:topAttrs].width,
+                             [tempText sizeWithAttributes:valAttrs].width));
     }
-    if (![title isEqualToString:_lastTitle]) {
-        _lastTitle = title;
-        _statusItem.button.title = title;
+
+    CGFloat totalW = padX * 2.0 + fanColW + (tempText != nil ? (tempColW + colGap) : 0.0);
+    CGFloat totalH = 22.0;
+
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(totalW, totalH)
+                                  flipped:NO
+                           drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        CGFloat x = padX;
+        CGFloat topY = 12.0;
+        CGFloat valY = 0.5;
+
+        if (tempText != nil) {
+            [tempHdr drawAtPoint:NSMakePoint(x, topY) withAttributes:topAttrs];
+            [tempText drawAtPoint:NSMakePoint(x, valY) withAttributes:valAttrs];
+            x += tempColW + colGap;
+        }
+        [fanHdr drawAtPoint:NSMakePoint(x, topY) withAttributes:topAttrs];
+        [fanText drawAtPoint:NSMakePoint(x, valY) withAttributes:valAttrs];
+        return YES;
+    }];
+    img.template = YES;
+    return img;
+}
+
+- (void)updateMenuBarTitle {
+    NSString *fanText = (_state.fan_max_rpm > 0.0)
+        ? [NSString stringWithFormat:@"%d%%", _state.fan_pct]
+        : @"--%";
+    NSString *tempText = nil;
+    if (_config.show_temp_in_bar) {
+        tempText = (_state.hot_c >= KAZE_SENSOR_MIN_C)
+            ? [NSString stringWithFormat:@"%.0f°C", _state.hot_c]
+            : @"--°C";
+    }
+    NSString *key = tempText
+        ? [NSString stringWithFormat:@"%@|%@", tempText, fanText]
+        : fanText;
+    if (![key isEqualToString:_lastTitle]) {
+        _lastTitle = key;
+        _statusItem.button.image = [self renderMenuBarImageTemp:tempText fan:fanText];
     }
 }
 
