@@ -44,10 +44,10 @@ if [[ ! -f "${CONF_FILE}" ]]; then
 # kaze fan curve configuration
 mode=curve
 show_temp=0
-point=42.0,20.0
-point=52.0,32.0
-point=62.0,50.0
-point=72.0,76.0
+point=45.0,20.0
+point=55.0,28.0
+point=65.0,44.0
+point=73.0,72.0
 point=80.0,100.0
 EOF
     chown "${TARGET_USER}:${TARGET_GID}" "${CONF_FILE}"

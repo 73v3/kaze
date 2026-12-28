@@ -9,7 +9,12 @@
 #include <stdbool.h>
 
 typedef struct {
+    double window[KAZE_AVG_WINDOW_SAMPLES];
+    int    window_count;
+    int    window_idx;
     double smooth_c;
+    double held_c;
+    int    emergency_streak;
     bool   initialised;
 } kaze_smoother_t;
 
@@ -26,8 +31,12 @@ double kaze_curve_eval(const kaze_config_t *cfg, double temp_c, double min_pct);
 // Apply hard thermal failsafe floor above KAZE_HARD_FLOOR_START_C.
 double kaze_apply_safety_floor(double curve_pct, double raw_hot_c);
 
-// Update asymmetric thermal smoother (fast rise, gentle fall, emergency bypass).
+// Update 5-second rolling mean + calm asymmetric EMA + downward hysteresis.
 double kaze_smoother_step(kaze_smoother_t *sm, double raw_hot_c, double dt_s);
+
+// Ease-out slew-rate limiter so fan RPM glides smoothly instead of revving abruptly.
+double kaze_rpm_glide(double current_rpm, double desired_rpm, double dt_s,
+                      bool emergency, double min_rpm, double max_rpm);
 
 // Convert percentage (RPM / Max RPM * 100) to clamped target RPM.
 double kaze_pct_to_rpm(double pct, double min_rpm, double max_rpm);

@@ -192,6 +192,8 @@ int main(int argc, char **argv) {
     memset(&smoother, 0, sizeof(smoother));
 
     bool we_own_fan = false;
+    bool gliding = false;
+    double applied_rpm = -1.0;
     double last_written_rpm = -1.0;
     int sensor_errors = 0;
     uint32_t clash_reasserts = 0;
@@ -224,7 +226,7 @@ int main(int argc, char **argv) {
         bool f_ok = kaze_smc_read_fan(&smc, &fan);
 
         bool failsafe_active = false;
-        double smooth_c = smoother.initialised ? smoother.smooth_c : 0.0;
+        double smooth_c = smoother.initialised ? smoother.held_c : 0.0;
         double target_rpm = f_ok ? fan.target_rpm : smc.fan_min_rpm;
         int target_pct = kaze_rpm_to_pct(target_rpm, smc.fan_max_rpm);
 
@@ -235,6 +237,8 @@ int main(int argc, char **argv) {
                 if (we_own_fan && !opt_dry_run) {
                     (void)kaze_smc_set_fan_auto(&smc);
                     we_own_fan = false;
+                    gliding = false;
+                    applied_rpm = -1.0;
                     last_written_rpm = -1.0;
                     fprintf(stderr, "kazed: sensor read failed %d times — handed fan back to Automatic\n",
                         sensor_errors);
@@ -245,14 +249,24 @@ int main(int argc, char **argv) {
             sensor_errors = 0;
             smooth_c = kaze_smoother_step(&smoother, temps.hot_c, dt_s);
 
+            if (config_reloaded) {
+                // Release downward hold when the user edits the curve so feedback feels direct.
+                smoother.held_c = smoother.smooth_c;
+                smooth_c = smoother.held_c;
+            }
+
             if (cfg.mode == KAZE_MODE_AUTO) {
                 if ((we_own_fan || config_reloaded) && !opt_dry_run) {
                     if (kaze_smc_set_fan_auto(&smc)) {
                         we_own_fan = false;
+                        gliding = false;
+                        applied_rpm = -1.0;
                         last_written_rpm = -1.0;
                     }
                 } else {
                     we_own_fan = false;
+                    gliding = false;
+                    applied_rpm = -1.0;
                     last_written_rpm = -1.0;
                 }
                 if (f_ok) {
@@ -262,11 +276,40 @@ int main(int argc, char **argv) {
             } else {
                 double curve_pct = kaze_curve_eval(&cfg, smooth_c, min_pct);
                 double final_pct = kaze_apply_safety_floor(curve_pct, temps.hot_c);
+                bool emergency = (smoother.emergency_streak >= KAZE_EMERGENCY_TICKS);
                 if (final_pct > curve_pct + 0.1) {
                     failsafe_active = true;
+                    emergency = true;
                 }
-                target_rpm = kaze_pct_to_rpm(final_pct, smc.fan_min_rpm, smc.fan_max_rpm);
-                target_pct = kaze_rpm_to_pct(target_rpm, smc.fan_max_rpm);
+                double desired_rpm = kaze_pct_to_rpm(final_pct, smc.fan_min_rpm, smc.fan_max_rpm);
+
+                if (applied_rpm < 0.0) {
+                    // Start smoothly from the fan's current speed rather than jumping.
+                    applied_rpm = f_ok ? fan.actual_rpm : smc.fan_min_rpm;
+                    if (applied_rpm < smc.fan_min_rpm) applied_rpm = smc.fan_min_rpm;
+                    if (applied_rpm > smc.fan_max_rpm) applied_rpm = smc.fan_max_rpm;
+                }
+
+                bool hit_ceiling = (final_pct >= 99.5) && (applied_rpm < smc.fan_max_rpm - 5.0);
+                bool hit_floor   = (final_pct <= min_pct + 0.5) && (applied_rpm > smc.fan_min_rpm + 5.0);
+                if (config_reloaded || emergency || hit_ceiling || hit_floor ||
+                    fabs(desired_rpm - applied_rpm) >= KAZE_RPM_DEADBAND) {
+                    gliding = true;
+                }
+
+                if (gliding) {
+                    applied_rpm = kaze_rpm_glide(
+                        applied_rpm, desired_rpm, dt_s, emergency,
+                        smc.fan_min_rpm, smc.fan_max_rpm
+                    );
+                    if (fabs(desired_rpm - applied_rpm) <= 15.0) {
+                        applied_rpm = desired_rpm;
+                        gliding = false;
+                    }
+                }
+
+                target_rpm = applied_rpm;
+                target_pct = kaze_rpm_to_pct(desired_rpm, smc.fan_max_rpm);
 
                 bool external_reset = !opt_dry_run && we_own_fan && f_ok && (fan.mode == 0);
                 if (external_reset) {
@@ -279,24 +322,23 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                bool hit_ceiling = (final_pct >= 99.5) && (last_written_rpm < smc.fan_max_rpm - 5.0);
-                bool hit_floor   = (final_pct <= min_pct + 0.5) && (last_written_rpm > smc.fan_min_rpm + 5.0);
+                bool at_endpoint = (applied_rpm >= smc.fan_max_rpm - 1.0 && last_written_rpm < smc.fan_max_rpm - 1.0) ||
+                                   (applied_rpm <= smc.fan_min_rpm + 1.0 && last_written_rpm > smc.fan_min_rpm + 1.0);
                 bool need_write  = !we_own_fan || external_reset || config_reloaded ||
-                                   hit_ceiling || hit_floor ||
-                                   fabs(target_rpm - last_written_rpm) >= KAZE_RPM_DEADBAND;
+                                   at_endpoint || fabs(applied_rpm - last_written_rpm) >= 25.0;
 
                 if (need_write) {
                     if (opt_dry_run) {
                         fprintf(stderr,
-                            "kazed [dry-run]: cpu=%.1fC gpu=%.1fC hot=%.1fC(%s) smooth=%.1fC -> %.0f rpm (%d%%)\n",
+                            "kazed [dry-run]: cpu=%.1fC gpu=%.1fC hot=%.1fC(%s) smooth=%.1fC -> glide=%.0f desired=%.0f (%d%%)\n",
                             temps.cpu_max_c, temps.gpu_max_c, temps.hot_c, temps.hot_sensor,
-                            smooth_c, target_rpm, target_pct);
+                            smooth_c, applied_rpm, desired_rpm, target_pct);
                         fflush(stderr);
                         we_own_fan = true;
-                        last_written_rpm = target_rpm;
-                    } else if (kaze_smc_set_fan_manual(&smc, target_rpm)) {
+                        last_written_rpm = applied_rpm;
+                    } else if (kaze_smc_set_fan_manual(&smc, applied_rpm)) {
                         we_own_fan = true;
-                        last_written_rpm = target_rpm;
+                        last_written_rpm = applied_rpm;
                         if (f_ok) fan.mode = 1;
                     } else {
                         fprintf(stderr, "kazed: SMC write failed (is kazed running as root?)\n");

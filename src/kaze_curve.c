@@ -29,25 +29,25 @@ void kaze_config_preset(kaze_config_t *cfg, kaze_preset_t preset) {
     cfg->mode = KAZE_MODE_CURVE;
 
     static const kaze_point_t early_pts[5] = {
-        { 42.0,  20.0 },
-        { 52.0,  32.0 },
-        { 62.0,  50.0 },
-        { 72.0,  76.0 },
+        { 45.0,  20.0 },
+        { 55.0,  28.0 },
+        { 65.0,  44.0 },
+        { 73.0,  72.0 },
         { 80.0, 100.0 }
     };
     static const kaze_point_t quiet_pts[5] = {
-        { 48.0,  20.0 },
-        { 58.0,  28.0 },
-        { 68.0,  46.0 },
-        { 76.0,  74.0 },
-        { 82.0, 100.0 }
+        { 50.0,  20.0 },
+        { 60.0,  26.0 },
+        { 70.0,  44.0 },
+        { 77.0,  72.0 },
+        { 83.0, 100.0 }
     };
     static const kaze_point_t cool_pts[5] = {
-        { 38.0,  24.0 },
-        { 48.0,  40.0 },
-        { 58.0,  60.0 },
-        { 68.0,  82.0 },
-        { 76.0, 100.0 }
+        { 40.0,  22.0 },
+        { 50.0,  34.0 },
+        { 60.0,  54.0 },
+        { 70.0,  80.0 },
+        { 77.0, 100.0 }
     };
 
     const kaze_point_t *src = early_pts;
@@ -203,20 +203,82 @@ double kaze_apply_safety_floor(double curve_pct, double raw_hot_c) {
 }
 
 double kaze_smoother_step(kaze_smoother_t *sm, double raw_hot_c, double dt_s) {
+    // Push into 5-second rolling ring buffer.
+    sm->window[sm->window_idx] = raw_hot_c;
+    sm->window_idx = (sm->window_idx + 1) % KAZE_AVG_WINDOW_SAMPLES;
+    if (sm->window_count < KAZE_AVG_WINDOW_SAMPLES) {
+        sm->window_count++;
+    }
+
+    double sum = 0.0;
+    for (int i = 0; i < sm->window_count; i++) {
+        sum += sm->window[i];
+    }
+    double avg_c = sum / (double)sm->window_count;
+
     if (!sm->initialised || dt_s <= 0.0) {
-        sm->smooth_c = raw_hot_c;
+        sm->smooth_c = avg_c;
+        sm->held_c = avg_c;
+        sm->emergency_streak = (raw_hot_c >= KAZE_EMERGENCY_BYPASS_C) ? 1 : 0;
         sm->initialised = true;
-        return sm->smooth_c;
+        return sm->held_c;
     }
-    // Immediate upward jump if raw core temperature crosses emergency threshold.
-    if (raw_hot_c >= KAZE_EMERGENCY_BYPASS_C && raw_hot_c > sm->smooth_c) {
+
+    // Track sustained emergency heat (require consecutive ticks so brief spikes do not rev).
+    if (raw_hot_c >= KAZE_EMERGENCY_BYPASS_C) {
+        sm->emergency_streak++;
+    } else {
+        sm->emergency_streak = 0;
+    }
+
+    if (sm->emergency_streak >= KAZE_EMERGENCY_TICKS && raw_hot_c > sm->smooth_c) {
         sm->smooth_c = raw_hot_c;
-        return sm->smooth_c;
+        sm->held_c = raw_hot_c;
+        return sm->held_c;
     }
-    double tau = (raw_hot_c >= sm->smooth_c) ? KAZE_TAU_RISE_S : KAZE_TAU_FALL_S;
+
+    // Calm asymmetric EMA on top of the 5-second rolling average.
+    double tau = (avg_c >= sm->smooth_c) ? KAZE_TAU_RISE_S : KAZE_TAU_FALL_S;
     double alpha = 1.0 - exp(-dt_s / tau);
-    sm->smooth_c += alpha * (raw_hot_c - sm->smooth_c);
-    return sm->smooth_c;
+    sm->smooth_c += alpha * (avg_c - sm->smooth_c);
+
+    // Downward hysteresis band: rise freely, but wait for a 2 C drop before stepping down.
+    if (sm->smooth_c >= sm->held_c) {
+        sm->held_c = sm->smooth_c;
+    } else if (sm->smooth_c <= sm->held_c - KAZE_HYSTERESIS_C) {
+        sm->held_c = sm->smooth_c + KAZE_HYSTERESIS_C;
+    }
+
+    return sm->held_c;
+}
+
+double kaze_rpm_glide(double current_rpm, double desired_rpm, double dt_s,
+                      bool emergency, double min_rpm, double max_rpm) {
+    if (dt_s <= 0.0) {
+        return clamp_d(desired_rpm, min_rpm, max_rpm);
+    }
+    double diff = desired_rpm - current_rpm;
+    if (fabs(diff) <= 1.0) {
+        return clamp_d(desired_rpm, min_rpm, max_rpm);
+    }
+
+    // Ease-out proportional step capped by max acoustic slew rate.
+    double ease_frac = 1.0 - exp(-dt_s / (emergency ? 1.5 : 4.0));
+    double step = diff * ease_frac;
+
+    double max_up   = (emergency ? KAZE_SLEW_EMERGENCY_RPM_S : KAZE_SLEW_UP_RPM_S) * dt_s;
+    double max_down = KAZE_SLEW_DOWN_RPM_S * dt_s;
+
+    if (step > max_up) step = max_up;
+    if (step < -max_down) step = -max_down;
+
+    // Ensure steady progress when far from target (avoid asymptotically stalling short of endpoints).
+    if (fabs(diff) > 15.0 && fabs(step) < 15.0 * dt_s) {
+        step = (diff > 0.0) ? (15.0 * dt_s) : (-15.0 * dt_s);
+        if (fabs(step) > fabs(diff)) step = diff;
+    }
+
+    return clamp_d(current_rpm + step, min_rpm, max_rpm);
 }
 
 double kaze_pct_to_rpm(double pct, double min_rpm, double max_rpm) {

@@ -45,11 +45,11 @@ static void test_default_curve_monotone_and_smooth(void) {
         prev = v;
     }
 
-    // Early kick-in check: already noticeably above idle by 55 C, strong by 70 C.
+    // Early kick-in check: gentle above idle by 55 C, strong by 73 C.
     double at55 = kaze_curve_eval(&cfg, 55.0, 20.0);
-    double at70 = kaze_curve_eval(&cfg, 70.0, 20.0);
-    assert(at55 > 35.0 && at55 < 45.0);
-    assert(at70 > 65.0 && at70 < 78.0);
+    double at73 = kaze_curve_eval(&cfg, 73.0, 20.0);
+    assert(approx(at55, 28.0, 1e-6));
+    assert(approx(at73, 72.0, 1e-6));
 }
 
 static void test_pchip_no_overshoot_on_steep_step(void) {
@@ -69,26 +69,49 @@ static void test_pchip_no_overshoot_on_steep_step(void) {
     }
 }
 
-static void test_asymmetric_smoother_and_emergency_bypass(void) {
+static void test_zen_smoother_spike_rejection_and_glide(void) {
     kaze_smoother_t sm;
     memset(&sm, 0, sizeof(sm));
 
-    double s0 = kaze_smoother_step(&sm, 50.0, 1.5);
-    assert(approx(s0, 50.0, 1e-6));
+    // Settle at 55 C for 5 seconds.
+    for (int i = 0; i < 5; i++) {
+        (void)kaze_smoother_step(&sm, 55.0, 1.0);
+    }
+    assert(approx(sm.held_c, 55.0, 1e-6));
 
-    // Rising step: should move > 40% of the way in one 1.5 s tick (fast kick-in).
-    double s_rise = kaze_smoother_step(&sm, 70.0, 1.5);
-    assert(s_rise > 58.0 && s_rise < 62.0);
+    // Brief 2-second spike to 78 C then back to 55 C: must NOT jump violently.
+    double peak = 0.0;
+    for (int i = 0; i < 2; i++) {
+        double v = kaze_smoother_step(&sm, 78.0, 1.0);
+        if (v > peak) peak = v;
+    }
+    assert(peak < 59.0);
 
-    // Falling step: should decay gently (< 20% of drop in one 1.5 s tick).
-    double before_fall = s_rise;
-    double s_fall = kaze_smoother_step(&sm, 45.0, 1.5);
-    double drop_frac = (before_fall - s_fall) / (before_fall - 45.0);
-    assert(drop_frac > 0.10 && drop_frac < 0.20);
+    // Sustained 76 C load for 20 seconds: smoothly climbs past 72 C.
+    double sustained = 0.0;
+    for (int i = 0; i < 20; i++) {
+        sustained = kaze_smoother_step(&sm, 76.0, 1.0);
+    }
+    assert(sustained > 72.0 && sustained <= 76.0);
 
-    // Emergency bypass: spike >= 82 C snaps immediately without lag.
-    double s_emg = kaze_smoother_step(&sm, 83.0, 1.5);
-    assert(approx(s_emg, 83.0, 1e-6));
+    // Downward hysteresis: dropping 1.5 C below held_c does NOT step down yet.
+    double before_hold = sm.held_c;
+    (void)kaze_smoother_step(&sm, 65.0, 1.0);
+    assert(approx(sm.held_c, before_hold, 1e-6));
+
+    // Emergency bypass requires 2 consecutive ticks >= 86 C.
+    double e1 = kaze_smoother_step(&sm, 87.0, 1.0);
+    assert(e1 < 86.0);
+    double e2 = kaze_smoother_step(&sm, 87.0, 1.0);
+    assert(approx(e2, 87.0, 1e-6));
+
+    // RPM glide respects acoustic slew limits (+180 up, -90 down, +800 emergency).
+    double r_up = kaze_rpm_glide(1200.0, 4000.0, 1.0, false, 1000.0, 4900.0);
+    assert(r_up > 1200.0 && r_up <= 1380.1);
+    double r_dn = kaze_rpm_glide(3500.0, 1000.0, 1.0, false, 1000.0, 4900.0);
+    assert(r_dn < 3500.0 && r_dn >= 3409.9);
+    double r_emg = kaze_rpm_glide(1200.0, 4900.0, 1.0, true, 1000.0, 4900.0);
+    assert(r_emg >= 1999.0);
 }
 
 static void test_safety_floor(void) {
@@ -172,7 +195,7 @@ static void test_config_and_state_roundtrip(void) {
 int main(void) {
     test_default_curve_monotone_and_smooth();
     test_pchip_no_overshoot_on_steep_step();
-    test_asymmetric_smoother_and_emergency_bypass();
+    test_zen_smoother_spike_rejection_and_glide();
     test_safety_floor();
     test_rpm_conversions();
     test_config_and_state_roundtrip();

@@ -24,20 +24,26 @@
 #define KAZE_GRAPH_TEMP_MAX_C   90.0
 #define KAZE_TARGET_CEILING_C   80.0
 
-// Control loop & thermal safety parameters.
-#define KAZE_POLL_INTERVAL_MS   1500
-#define KAZE_TAU_RISE_S         2.5
-#define KAZE_TAU_FALL_S         10.0
-#define KAZE_EMERGENCY_BYPASS_C 82.0
-#define KAZE_HARD_FLOOR_START_C 88.0
-#define KAZE_HARD_FLOOR_FULL_C  93.0
-#define KAZE_RPM_DEADBAND       40.0
-#define KAZE_SENSOR_MIN_C       5.0
-#define KAZE_SENSOR_MAX_C       125.0
-#define KAZE_MAX_SENSOR_ERRORS  3
-#define KAZE_MAX_SENSORS        128
-#define KAZE_STATE_STALE_S      8
-#define KAZE_MAX_CONFIG_BYTES   4096
+// Control loop & zen acoustic smoothing parameters.
+#define KAZE_POLL_INTERVAL_MS     1000
+#define KAZE_AVG_WINDOW_SAMPLES   5     // 5-second rolling mean filters brief core bursts
+#define KAZE_TAU_RISE_S           8.0   // Smooth, deliberate ramp-up on sustained load
+#define KAZE_TAU_FALL_S           22.0  // Calm exhale so fan holds steady between bursts
+#define KAZE_HYSTERESIS_C         2.0   // Require 2 C drop before stepping fan speed down
+#define KAZE_EMERGENCY_BYPASS_C   86.0  // Sustained >= 86 C bypasses calm smoothing
+#define KAZE_EMERGENCY_TICKS      2     // Require 2 consecutive ticks (>= 2 s) for bypass
+#define KAZE_HARD_FLOOR_START_C   88.0
+#define KAZE_HARD_FLOOR_FULL_C    93.0
+#define KAZE_RPM_DEADBAND         120.0 // Ignore tiny ripples (~2.5% of max RPM)
+#define KAZE_SLEW_UP_RPM_S        180.0 // Max normal acceleration (gentle, no motor whine)
+#define KAZE_SLEW_DOWN_RPM_S      90.0  // Max normal deceleration (imperceptible exhale)
+#define KAZE_SLEW_EMERGENCY_RPM_S 800.0 // Fast spin-up during thermal emergency
+#define KAZE_SENSOR_MIN_C         5.0
+#define KAZE_SENSOR_MAX_C         125.0
+#define KAZE_MAX_SENSOR_ERRORS    3
+#define KAZE_MAX_SENSORS          128
+#define KAZE_STATE_STALE_S        8
+#define KAZE_MAX_CONFIG_BYTES     4096
 
 typedef enum {
     KAZE_MODE_CURVE = 0,
